@@ -105,6 +105,17 @@ DOCKER_SMOKE_SCRIPT = SMOKE_SCRIPT + textwrap.dedent(
     ssh -i /root/.ssh/smoke -o BatchMode=yes -o StrictHostKeyChecking=no \\
         -o UserKnownHostsFile=/dev/null root@127.0.0.1 salt-call --version \\
         || fail "salt-call over SSH"
+    # As kitchen does: a regular user over SSH, then sudo
+    useradd -m smoke
+    echo 'smoke ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/smoke
+    mkdir -p -m 0700 /home/smoke/.ssh
+    cp /root/.ssh/smoke.pub /home/smoke/.ssh/authorized_keys
+    chown -R smoke: /home/smoke/.ssh
+    ssh -i /root/.ssh/smoke -o BatchMode=yes -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null smoke@127.0.0.1 sudo -n salt-call --version \
+        || fail "sudo salt-call over SSH as a regular user"
+    /opt/chef/embedded/bin/ruby --version || fail "kitchen-salt ruby"
+    /opt/chef/embedded/bin/gem --version || fail "kitchen-salt gem"
     echo "SALT-SMOKE-RESULT=$rc"
     exit $rc
     """

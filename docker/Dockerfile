@@ -35,27 +35,31 @@ LABEL org.opencontainers.image.title="SaltStack NG test platform ${OS}" \
 
 ENV container=docker
 
-# systemd, sshd and the tools tests commonly need
+# systemd, sshd, the tools tests commonly need and the kitchen-salt
+# verifier's dependencies (ruby, gem, git, patch)
 RUN set -eu; \
     if command -v apt-get >/dev/null; then \
         apt-get update; \
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             systemd systemd-sysv dbus openssh-server openssh-client sudo \
             ca-certificates curl gnupg iproute2 iputils-ping procps \
-            findutils hostname less tar gzip xz-utils; \
+            findutils hostname less tar gzip xz-utils lsb-release \
+            ruby ruby-dev git patch; \
         rm -rf /var/lib/apt/lists/*; \
     elif command -v dnf >/dev/null; then \
         dnf install -y --allowerasing --setopt=install_weak_deps=False \
             systemd dbus openssh-server openssh-clients sudo \
             ca-certificates curl gnupg2 iproute iputils procps-ng \
-            findutils hostname less tar gzip xz which; \
+            findutils hostname less tar gzip xz which \
+            ruby ruby-devel git-core patch; \
         dnf clean all; \
         rm -rf /var/cache/dnf; \
     elif command -v zypper >/dev/null; then \
         zypper --non-interactive install --no-recommends \
             systemd dbus-1 openssh-server openssh-clients sudo \
             ca-certificates curl gpg2 iproute2 iputils procps \
-            findutils hostname less tar gzip xz which; \
+            findutils hostname less tar gzip xz which gawk \
+            ruby ruby-devel git-core patch; \
         zypper clean --all; \
     else \
         echo "${BASE_IMAGE} has none of apt-get, dnf or zypper" >&2; \
@@ -72,7 +76,10 @@ COPY files/systemd/ /etc/systemd/system/
 # /etc/shadow with mode 0000 (RHEL-like) is made readable by its owner,
 # root: hosts with the AppArmor unix-chkpwd profile (Ubuntu 25.04+) deny
 # unix_chkpwd the capability to read it otherwise, which breaks PAM, e.g.
-# SSH logins. Units that cannot work in a container are masked.
+# SSH logins. sssd, which authselect configures on RHEL-like systems, does
+# not run in a container: user and group lookups use the local files only.
+# kitchen-salt runs its verifier with /opt/chef/embedded/bin/{ruby,gem}.
+# Units that cannot work in a container are masked.
 RUN set -eu; \
     for binary in /opt/saltstack/salt/salt /opt/saltstack/salt/salt-* /opt/saltstack/salt/spm; do \
         if [ -f "${binary}" ] && [ -x "${binary}" ]; then ln -sf "${binary}" /usr/bin/; fi; \
@@ -83,6 +90,13 @@ RUN set -eu; \
     for file in /etc/shadow /etc/gshadow; do \
         if [ -e "${file}" ] && [ "$(stat -c %a "${file}")" = 0 ]; then chmod 0400 "${file}"; fi; \
     done; \
+    if [ -f /etc/nsswitch.conf ]; then \
+        sed -i -E '/^(passwd|group|shadow|gshadow|netgroup|automount|services|sudoers):/s/[[:space:]]+sss\b//' \
+            /etc/nsswitch.conf; \
+    fi; \
+    mkdir -p /opt/chef/embedded/bin; \
+    ln -sf "$(command -v ruby)" /opt/chef/embedded/bin/ruby; \
+    ln -sf "$(command -v gem)" /opt/chef/embedded/bin/gem; \
     if [ ! -e /usr/lib/systemd/system/sshd-keygen@.service ]; then \
         systemctl enable ssh-host-keys.service; \
     fi; \
