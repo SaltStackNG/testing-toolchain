@@ -27,7 +27,6 @@ Local example:
 from __future__ import annotations
 
 import argparse
-import csv
 import fnmatch
 import hashlib
 import json
@@ -354,6 +353,8 @@ def cmd_docker_build(args: argparse.Namespace) -> None:
     ]  # fmt: skip
     if args.source:
         cmdline += ["--build-arg", f"SOURCE={args.source}"]
+    if args.cache:
+        cmdline += ["--cache-from", args.cache, "--cache-to", f"{args.cache},mode=max"]
     with tempfile.TemporaryDirectory(prefix="images-") as tmpdir:
         metadata_file = pathlib.Path(tmpdir) / "metadata.json"
         if args.push_by_digest:
@@ -410,18 +411,23 @@ def cmd_docker_smoke(args: argparse.Namespace) -> None:
 # ----- containerdisk ------------------------------------------------------------------------------
 
 
-def fetch_cloud_image(catalog: dict, os_name: str, arch: str) -> pathlib.Path:
+def cloud_image_dir(os_name: str, arch: str) -> pathlib.Path:
+    return CACHE_DIR / "cloud-images" / os_name / arch
+
+
+def resolve_cloud_image(catalog: dict, os_name: str, arch: str) -> tuple[str, str, str]:
     """
-    Download the OS cloud image into the cache and verify its checksum
+    The URL, file name and checksum of the OS cloud image, from the
+    distribution's checksum file
     """
     spec = catalog["os"][os_name]["cloud_image"]
     arch_name = spec["arch_names"][arch]
     checksums_url = spec["checksums"].format(arch=arch_name)
     pattern = spec["file"].format(arch=arch_name)
-    cache = CACHE_DIR / "cloud-images" / os_name / arch
-    checksums_file = cache / "checksums"
-    download(checksums_url, checksums_file)
-    checksums = parse_checksums(checksums_file.read_text(encoding="utf-8"))
+    with tempfile.TemporaryDirectory(prefix="images-checksums-") as tmpdir:
+        checksums_file = pathlib.Path(tmpdir) / "checksums"
+        download(checksums_url, checksums_file)
+        checksums = parse_checksums(checksums_file.read_text(encoding="utf-8"))
     matches = sorted(name for name in checksums if fnmatch.fnmatchcase(name, pattern))
     if len(matches) != 1:
         raise ImagesError(
@@ -429,13 +435,27 @@ def fetch_cloud_image(catalog: dict, os_name: str, arch: str) -> pathlib.Path:
             f"found {len(matches) or 'none'}: {', '.join(matches)}"
         )
     filename = matches[0]
-    expected = checksums[filename]
+    url = checksums_url.rsplit("/", 1)[0] + "/" + filename
+    return url, filename, checksums[filename]
+
+
+def fetch_cloud_image(catalog: dict, os_name: str, arch: str) -> pathlib.Path:
+    """
+    Download the OS cloud image into the cache and verify its checksum
+    """
+    url, filename, expected = resolve_cloud_image(catalog, os_name, arch)
     algorithm = HASH_BY_LENGTH[len(expected)]
+    cache = cloud_image_dir(os_name, arch)
     image = cache / filename
+    # Only the current image is kept, e.g. in the CI cache
+    if cache.is_dir():
+        for stale in cache.iterdir():
+            if stale.name != filename:
+                log.info("Removing the outdated %s", stale)
+                stale.unlink()
     if image.is_file() and file_hash(image, algorithm) == expected:
         log.info("Using the cached %s", image)
         return image
-    url = checksums_url.rsplit("/", 1)[0] + "/" + filename
     download(url, image)
     actual = file_hash(image, algorithm)
     if actual != expected:
@@ -443,6 +463,20 @@ def fetch_cloud_image(catalog: dict, os_name: str, arch: str) -> pathlib.Path:
         raise ImagesError(f"{algorithm} of {url} is {actual}, expected {expected}")
     log.info("%s %s verified", filename, algorithm)
     return image
+
+
+def cmd_cloud_image_checksum(args: argparse.Namespace) -> None:
+    """
+    Print the checksum of the current OS cloud image, e.g. as a cache key
+    """
+    catalog = load_catalog()
+    check_os_arch(catalog, args.os, args.arch)
+    _, filename, checksum = resolve_cloud_image(catalog, args.os, args.arch)
+    set_gh_outputs(
+        filename=filename,
+        checksum=checksum,
+        cache_path=str(cloud_image_dir(args.os, args.arch).relative_to(REPO_ROOT)),
+    )
 
 
 def run_artifact_url(repo: str, run_id: str, arch: str, token: str) -> str:
@@ -530,30 +564,59 @@ def parse_size(size: str) -> int:
     return int(match.group("number")) * 1024 ** "_KMG".index(match.group("unit") or "_")
 
 
+def guestfish(disk: pathlib.Path, script: str, readonly: bool = False) -> str:
+    cmdline = ["guestfish", "--format=qcow2", "--add", str(disk)]
+    if readonly:
+        cmdline.append("--ro")
+    return run(*cmdline, input="run\n" + script, capture_output=True, text=True).stdout
+
+
 def grow_disk(source: pathlib.Path, dest: pathlib.Path, grow: int) -> None:
     """
-    Copy the cloud image into a larger qcow2, expanding its largest partition
-    and file system: cloud images leave too little free space for the onedir
+    Copy the cloud image into a larger qcow2 and grow its root partition and
+    file system in place: cloud images leave too little free space for the
+    onedir. virt-resize is not used, it moves partitions, which breaks the
+    BIOS boot of GRUB (Ubuntu 26.04, Amazon Linux); the root partition must
+    be the last one on the disk, as in every cloud image of the catalog.
     """
-    info = json.loads(
-        run(
-            "qemu-img", "info", "--output=json", source, capture_output=True, text=True
-        ).stdout
-    )  # fmt: skip
-    ret = run(
-        "virt-filesystems", "--add", source, "--partitions", "--long", "--csv",
-        capture_output=True, text=True,
-    )  # fmt: skip
-    rows = list(csv.DictReader(ret.stdout.splitlines()))
-    if not rows:
+    run("qemu-img", "convert", "-O", "qcow2", source, dest)
+    run("qemu-img", "resize", "-q", dest, f"+{grow}")
+    device = "/dev/sda"
+    parttype = guestfish(dest, f"part-get-parttype {device}\n", readonly=True).strip()
+    partitions = [
+        {key: int(value) for key, value in re.findall(r"part_(num|start|end|size): (\d+)", block)}
+        for block in guestfish(dest, f"part-list {device}\n", readonly=True).split("}")
+        if "part_num" in block
+    ]
+    if not partitions:
         raise ImagesError(f"No partitions found in {source.name}")
-    partition = max(rows, key=lambda row: int(row["Size"]))["Name"]
-    log.info("Growing %s by %s bytes, expanding %s", source.name, grow, partition)
-    run("qemu-img", "create", "-q", "-f", "qcow2", dest, str(info["virtual-size"] + grow))
-    run(
-        "virt-resize", "--format", "qcow2", "--output-format", "qcow2",
-        "--expand", partition, source, dest,
-    )  # fmt: skip
+    root = max(partitions, key=lambda part: part["size"])
+    if root["end"] != max(part["end"] for part in partitions):
+        raise ImagesError(
+            f"The largest partition {device}{root['num']} of {source.name} is not the last one, "
+            "it cannot be grown in place"
+        )
+    partition = f"{device}{root['num']}"
+    vfs_type = guestfish(dest, f"vfs-type {partition}\n", readonly=True).strip()
+    sectors = int(guestfish(dest, f"blockdev-getsz {device}\n", readonly=True))
+    # Leave room for the backup GPT, 34 sectors of 512 bytes
+    end_sector = sectors - (34 if parttype == "gpt" else 0) - 1
+    log.info(
+        "Growing %s (%s, %s) of %s by %s bytes", partition, parttype, vfs_type, source.name, grow
+    )
+    script = ""
+    if parttype == "gpt":
+        script += f"part-expand-gpt {device}\n"
+    script += f"part-resize {device} {root['num']} {end_sector}\n"
+    if vfs_type.startswith("ext"):
+        script += f"e2fsck-f {partition}\nresize2fs {partition}\n"
+    elif vfs_type == "xfs":
+        script += f"mount {partition} /\nxfs-growfs /\n"
+    elif vfs_type == "btrfs":
+        script += f"mount {partition} /\nbtrfs-filesystem-resize /\n"
+    else:
+        raise ImagesError(f"Cannot grow the {vfs_type} file system of {partition}")
+    guestfish(dest, script)
 
 
 def cmd_qcow2(args: argparse.Namespace) -> None:
@@ -562,7 +625,7 @@ def cmd_qcow2(args: argparse.Namespace) -> None:
     """
     catalog = load_catalog()
     check_os_arch(catalog, args.os, args.arch)
-    require("virt-customize", "virt-resize", "virt-filesystems", "qemu-img")
+    require("virt-customize", "guestfish", "qemu-img")
     os_spec = catalog["os"][args.os]
     tarball = fetch_onedir(args.onedir, args.arch)
     salt_version = onedir_salt_version(tarball, args.arch)
@@ -817,6 +880,13 @@ def main() -> int:
     cmd.add_argument(
         "--base-image", default="", help="Defaults to <salt_image>:<version>-<os> from the catalog"
     )
+    cmd.add_argument(
+        "--cache", default="", help="BuildKit cache, e.g. type=gha,scope=docker-debian-13-x86_64"
+    )
+
+    cmd = add("cloud-image-checksum", cmd_cloud_image_checksum)
+    cmd.add_argument("--os", required=True, help="Operating system from the catalog")
+    cmd.add_argument("--arch", required=True, help="Architecture from the catalog")
 
     cmd = add("docker-smoke", cmd_docker_smoke)
     cmd.add_argument("image_ref", help="The local image to test")
