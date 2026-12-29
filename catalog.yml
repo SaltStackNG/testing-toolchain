@@ -16,6 +16,11 @@ image_prefix: ghcr.io/saltstackng/testing-toolchain
 # SaltStack NG container images, tagged <version>-<os>
 salt_image: ghcr.io/saltstackng/salt
 
+# Added to the cloud image's disk, whose largest partition and file system
+# are expanded: cloud images leave too little free space for the onedir.
+# An OS entry may override it.
+grow: 2G
+
 # Architectures, named as in the Salt onedir artifacts. Each one is built on a
 # native GitHub runner, without QEMU user-mode emulation.
 archs:

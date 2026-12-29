@@ -89,7 +89,7 @@ Images → Run workflow**):
 | Input | Description |
 |-------|-------------|
 | `version` | SaltStack NG version, e.g. `4009.0.0`: the tag of the docker base image `ghcr.io/saltstackng/salt:<version>-<os>` and of every built image |
-| `onedir-url` | containerdisk only: URL of the onedir tarball, `{arch}` is replaced by `x86_64` / `arm64`, e.g. `https://example.com/salt-3009.0-onedir-linux-{arch}.tar.xz` |
+| `onedir-url` | containerdisk only: where Salt comes from. Either the URL of a SaltStackNG/salt Actions run, e.g. `https://github.com/SaltStackNG/salt/actions/runs/52543841012`, whose `salt-*-onedir-linux-<arch>.tar.xz` artifacts are used, or the URL of the onedir tarball with `{arch}` replaced by `x86_64` / `arm64`, e.g. `https://example.com/salt-3009.0-onedir-linux-{arch}.tar.xz` |
 | `kind` | `all`, `docker` or `containerdisk` |
 | `os` | Comma separated operating systems, or `all` |
 | `arch` | `all`, `x86_64` or `arm64` |
@@ -115,11 +115,14 @@ Access:
 - The docker kind pulls `ghcr.io/saltstackng/salt` with the workflow's
   `GITHUB_TOKEN`. While that package is private, grant this repository read
   access in its package settings (**Manage Actions access**).
-- `onedir-url` may point at a public URL, a release asset or a workflow
-  artifact of the API (`https://api.github.com/repos/<owner>/<repo>/actions/artifacts/<id>/zip`,
-  the zip is unpacked). For github.com URLs the `ONEDIR_TOKEN` secret, or else
-  `GITHUB_TOKEN`, is sent; a token for another repository's artifacts needs
-  `actions: read` on it.
+- `onedir-url` may point at an Actions run, a public URL, a release asset or a
+  workflow artifact of the API (`https://api.github.com/repos/<owner>/<repo>/actions/artifacts/<id>/zip`,
+  the zip is unpacked). Artifacts are only kept for a few days (7 for the
+  onedir of SaltStackNG/salt CI), an expired one is reported as such.
+  Downloading artifacts needs a token even from a public repository: for
+  github.com URLs the `ONEDIR_TOKEN` secret, or else `GITHUB_TOKEN`, is sent.
+  If `GITHUB_TOKEN` is refused, add an `ONEDIR_TOKEN` secret with read access
+  to the Actions of SaltStackNG/salt (fine-grained token, `Actions: read`).
 
 ## Building locally
 
@@ -133,7 +136,8 @@ Debian/Ubuntu), `qemu-img`, `qemu-system-*`, `cloud-localds`
 scripts/images.py docker-build --os debian-13 --arch x86_64 --version 4009.0.0
 scripts/images.py docker-smoke ghcr.io/saltstackng/testing-toolchain/debian-13:4009.0.0-x86_64
 
-# containerdisk: qcow2 from a onedir path or URL, smoke test, then the image
+# containerdisk: qcow2 from a onedir path, URL or Actions run URL (artifacts
+# need ONEDIR_TOKEN, e.g. ONEDIR_TOKEN=$(gh auth token)), smoke test, then the image
 scripts/images.py qcow2 --os debian-13 --arch x86_64 \
   --onedir salt-3009.0-onedir-linux-x86_64.tar.xz --output build/debian-13-x86_64.qcow2
 scripts/images.py qcow2-smoke build/debian-13-x86_64.qcow2 --arch x86_64

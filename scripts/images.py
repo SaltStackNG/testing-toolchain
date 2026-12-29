@@ -27,6 +27,7 @@ Local example:
 from __future__ import annotations
 
 import argparse
+import csv
 import fnmatch
 import hashlib
 import json
@@ -65,6 +66,11 @@ BSD_CHECKSUM_RE = re.compile(
     r"^SHA(?:256|512) \((?P<file>[^)]+)\) = (?P<hash>[0-9a-fA-F]{64,128})$"
 )
 HASH_BY_LENGTH = {64: "sha256", 128: "sha512"}
+# A GitHub Actions run, whose salt-<version>-onedir-linux-<arch>.tar.xz
+# artifact is the onedir
+RUN_URL_RE = re.compile(
+    r"^https://github\.com/(?P<repo>[^/]+/[^/]+)/actions/runs/(?P<run_id>\d+)(?:/attempts/\d+)?/?$"
+)
 # Hosts the onedir token is sent to, to download release assets or workflow
 # artifacts of private repositories
 GITHUB_HOSTS = ("github.com", "api.github.com")
@@ -109,6 +115,28 @@ LINK_BINARIES = (
     '/opt/saltstack/salt/spm; do if [ -f "$binary" ] && [ -x "$binary" ]; then '
     'ln -sf "$binary" /usr/bin/; fi; done'
 )
+# virt-customize --install does not know every distribution (Amazon Linux)
+INSTALL_PACKAGES = (
+    "set -e; "
+    "if command -v dnf >/dev/null; then "
+    "dnf install -y --setopt=install_weak_deps=False {packages}; dnf clean all; "
+    "elif command -v apt-get >/dev/null; then "
+    "export DEBIAN_FRONTEND=noninteractive; apt-get update; "
+    "apt-get install -y --no-install-recommends {packages}; apt-get clean; "
+    "elif command -v zypper >/dev/null; then "
+    "zypper --non-interactive install --no-recommends {packages}; zypper clean --all; "
+    'else echo "none of dnf, apt-get or zypper" >&2; exit 1; fi'
+)
+# libguestfs relabels in its appliance, which on Ubuntu has no SELinux
+# support: it falls back to /.autorelabel, a relabel and reboot on every boot
+# of the containerDisk. The guest's own setfiles relabels it offline instead.
+SELINUX_RELABEL = (
+    "set -e; . /etc/selinux/config; "
+    "setfiles -F -e /proc -e /sys -e /dev -e /run "
+    '"/etc/selinux/$SELINUXTYPE/contexts/files/file_contexts" /; '
+    "rm -f /.autorelabel"
+)
+SIZE_RE = re.compile(r"^(?P<number>\d+)(?P<unit>[KMG]?)$")
 UEFI_AARCH64 = (
     "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
     "/usr/share/edk2/aarch64/QEMU_EFI.fd",
@@ -247,7 +275,8 @@ def cmd_matrix(args: argparse.Namespace) -> None:
     if "containerdisk" in kinds:
         if not args.onedir_url:
             raise ImagesError("The containerdisk kind needs the onedir tarball URL")
-        if len(archs) > 1 and "{arch}" not in args.onedir_url:
+        is_run = RUN_URL_RE.match(args.onedir_url.strip())
+        if len(archs) > 1 and "{arch}" not in args.onedir_url and not is_run:
             raise ImagesError(
                 "The onedir URL needs an {arch} placeholder to build "
                 f"{' and '.join(archs)}, or select one architecture"
@@ -405,11 +434,42 @@ def fetch_cloud_image(catalog: dict, os_name: str, arch: str) -> pathlib.Path:
     return image
 
 
+def run_artifact_url(repo: str, run_id: str, arch: str, token: str) -> str:
+    """
+    The download URL of the onedir artifact of a GitHub Actions run
+    """
+    with tempfile.TemporaryDirectory(prefix="images-run-") as tmpdir:
+        listing = pathlib.Path(tmpdir) / "artifacts.json"
+        download(
+            f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100",
+            listing,
+            token=token,
+        )
+        artifacts = json.loads(listing.read_text(encoding="utf-8"))["artifacts"]
+    pattern = f"salt-*-onedir-linux-{arch}.tar.xz"
+    matches = [a for a in artifacts if fnmatch.fnmatchcase(a["name"], pattern)]
+    if len(matches) != 1:
+        raise ImagesError(
+            f"Expected one {pattern} artifact in {repo} run {run_id}, found "
+            f"{', '.join(a['name'] for a in matches) or 'none'}"
+        )
+    artifact = matches[0]
+    if artifact["expired"]:
+        raise ImagesError(f"The artifact {artifact['name']} of {repo} run {run_id} has expired")
+    log.info("Using the artifact %s of %s run %s", artifact["name"], repo, run_id)
+    return artifact["archive_download_url"]
+
+
 def fetch_onedir(onedir: str, arch: str) -> pathlib.Path:
     """
-    Return the onedir tarball: a local path, or a URL ({arch} is replaced)
+    Return the onedir tarball: a local path, a GitHub Actions run URL (its
+    salt-*-onedir-linux-<arch>.tar.xz artifact) or a URL ({arch} is replaced)
     downloaded into the cache. A GitHub workflow artifact zip is unpacked.
     """
+    token = os.environ.get("ONEDIR_TOKEN", "")
+    run_url = RUN_URL_RE.match(onedir.strip())
+    if run_url:
+        onedir = run_artifact_url(run_url.group("repo"), run_url.group("run_id"), arch, token)
     onedir = onedir.replace("{arch}", arch)
     if "://" not in onedir:
         path = pathlib.Path(onedir).resolve()
@@ -418,12 +478,13 @@ def fetch_onedir(onedir: str, arch: str) -> pathlib.Path:
         return path
     basename = pathlib.PurePosixPath(urllib.parse.urlsplit(onedir).path).name
     cache = CACHE_DIR / "onedir" / hashlib.sha256(onedir.encode()).hexdigest()[:16]
+    cached = sorted(cache.glob("*.tar.xz"))
+    if cached:
+        log.info("Using the cached %s", cached[0])
+        return cached[0]
     tarball = cache / (basename if basename.endswith(".tar.xz") else "onedir.tar.xz")
-    if tarball.is_file():
-        log.info("Using the cached %s", tarball)
-        return tarball
     download_file = cache / "download"
-    download(onedir, download_file, token=os.environ.get("ONEDIR_TOKEN", ""))
+    download(onedir, download_file, token=token)
     if zipfile.is_zipfile(download_file):
         with zipfile.ZipFile(download_file) as zfh:
             members = [n for n in zfh.namelist() if n.endswith(".tar.xz")]
@@ -451,13 +512,46 @@ def onedir_salt_version(tarball: pathlib.Path, arch: str) -> str:
     return match.group("version")
 
 
+def parse_size(size: str) -> int:
+    match = SIZE_RE.match(str(size).strip().upper())
+    if not match:
+        raise ImagesError(f"Invalid size {size!r}, e.g. 2G")
+    return int(match.group("number")) * 1024 ** "_KMG".index(match.group("unit") or "_")
+
+
+def grow_disk(source: pathlib.Path, dest: pathlib.Path, grow: int) -> None:
+    """
+    Copy the cloud image into a larger qcow2, expanding its largest partition
+    and file system: cloud images leave too little free space for the onedir
+    """
+    info = json.loads(
+        run(
+            "qemu-img", "info", "--output=json", source, capture_output=True, text=True
+        ).stdout
+    )  # fmt: skip
+    ret = run(
+        "virt-filesystems", "--add", source, "--partitions", "--long", "--csv",
+        capture_output=True, text=True,
+    )  # fmt: skip
+    rows = list(csv.DictReader(ret.stdout.splitlines()))
+    if not rows:
+        raise ImagesError(f"No partitions found in {source.name}")
+    partition = max(rows, key=lambda row: int(row["Size"]))["Name"]
+    log.info("Growing %s by %s bytes, expanding %s", source.name, grow, partition)
+    run("qemu-img", "create", "-q", "-f", "qcow2", dest, str(info["virtual-size"] + grow))
+    run(
+        "virt-resize", "--format", "qcow2", "--output-format", "qcow2",
+        "--expand", partition, source, dest,
+    )  # fmt: skip
+
+
 def cmd_qcow2(args: argparse.Namespace) -> None:
     """
     Build the containerDisk qcow2: the OS cloud image with the Salt onedir
     """
     catalog = load_catalog()
     check_os_arch(catalog, args.os, args.arch)
-    require("virt-customize", "qemu-img")
+    require("virt-customize", "virt-resize", "virt-filesystems", "qemu-img")
     os_spec = catalog["os"][args.os]
     tarball = fetch_onedir(args.onedir, args.arch)
     salt_version = onedir_salt_version(tarball, args.arch)
@@ -470,7 +564,7 @@ def cmd_qcow2(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory(prefix="images-qcow2-", dir=output.parent) as tmpdir:
         tmp = pathlib.Path(tmpdir)
         disk = tmp / "disk.qcow2"
-        run("qemu-img", "convert", "-O", "qcow2", cloud_image, disk)
+        grow_disk(cloud_image, disk, parse_size(os_spec.get("grow", catalog.get("grow", "2G"))))
         # The tarball's top level directory is salt/
         saltstack = tmp / "saltstack"
         saltstack.mkdir()
@@ -479,7 +573,7 @@ def cmd_qcow2(args: argparse.Namespace) -> None:
             raise ImagesError(f"{tarball.name} has no salt/salt-call, is it a Salt onedir?")
         cmdline = [
             "virt-customize", "--format", "qcow2", "--add", str(disk),
-            "--memsize", "2048", "--smp", "2",
+            "--memsize", "2048", "--smp", "2", "--no-selinux-relabel",
             "--copy-in", f"{saltstack}:/opt",
         ]  # fmt: skip
         for unit in SYSTEMD_UNITS:
@@ -495,13 +589,18 @@ def cmd_qcow2(args: argparse.Namespace) -> None:
             "--mkdir", "/srv/salt", "--mkdir", "/srv/pillar",
         ]  # fmt: skip
         if os_spec.get("packages"):
-            cmdline += ["--install", ",".join(os_spec["packages"])]
+            packages = " ".join(shlex.quote(package) for package in os_spec["packages"])
+            cmdline += ["--run-command", INSTALL_PACKAGES.format(packages=packages)]
         cmdline += ["--run-command", "salt-call --version"]
         # virt-customize sets a random machine ID: every VM of the containerDisk
         # would share it, an empty file makes systemd generate one on first boot
-        cmdline += ["--truncate", "/etc/machine-id"]
+        # (openSUSE ships none, systemd creates it on first boot)
+        cmdline += [
+            "--run-command",
+            "if [ -e /etc/machine-id ]; then truncate -s 0 /etc/machine-id; fi",
+        ]
         if os_spec.get("selinux"):
-            cmdline += ["--selinux-relabel"]
+            cmdline += ["--run-command", SELINUX_RELABEL]
         run(*cmdline)
         # Compressed, without the unused blocks
         run("qemu-img", "convert", "-c", "-O", "qcow2", disk, output.with_suffix(".part"))
@@ -696,7 +795,11 @@ def main() -> int:
     cmd.add_argument("--os", default="all", help="Comma separated operating systems, or all")
     cmd.add_argument("--arch", default="all", help="Comma separated architectures, or all")
     cmd.add_argument("--version", default="", help="SaltStack NG version to validate")
-    cmd.add_argument("--onedir-url", default="", help="Onedir tarball URL, {arch} is replaced")
+    cmd.add_argument(
+        "--onedir-url",
+        default="",
+        help="Onedir tarball URL ({arch} is replaced) or GitHub Actions run URL",
+    )
 
     cmd = add("docker-build", cmd_docker_build)
     add_build_args(cmd)
@@ -712,7 +815,10 @@ def main() -> int:
     cmd.add_argument("--arch", required=True, help="Architecture from the catalog")
     cmd.add_argument(
         "--onedir", required=True,
-        help="Onedir tarball path or URL, {arch} is replaced; a GitHub artifact zip is unpacked",
+        help=(
+            "Onedir tarball path, URL ({arch} is replaced; a GitHub artifact zip is unpacked) "
+            "or GitHub Actions run URL"
+        ),
     )  # fmt: skip
     cmd.add_argument("--output", required=True, help="Path of the qcow2 to write")
 

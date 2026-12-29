@@ -24,7 +24,9 @@ on:
         type: string
         default: ""
         description: >-
-          containerdisk only: URL of salt-<version>-onedir-linux-{arch}.tar.xz,
+          containerdisk only: a SaltStackNG/salt Actions run URL
+          (https://github.com/SaltStackNG/salt/actions/runs/<id>, its onedir
+          artifacts are used) or the URL of salt-<version>-onedir-linux-{arch}.tar.xz,
           {arch} is replaced by x86_64 / arm64
       kind:
         type: choice
