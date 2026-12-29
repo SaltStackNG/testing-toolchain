@@ -1,0 +1,358 @@
+---
+name: Build Images
+
+# Manually build the test platform images described by catalog.yml for every
+# selected kind, OS and architecture on native runners, smoke test them and
+# optionally push them to the GitHub Container Registry as one multi-arch
+# image per kind and OS:
+#
+#   ghcr.io/<owner>/<repository>/<os>:<version>                 docker
+#   ghcr.io/<owner>/<repository>/containerdisk-<os>:<version>   KubeVirt containerDisk
+#
+# docker images are built on ghcr.io/saltstackng/salt:<version>-<os>,
+# containerDisks from the OS cloud image and the onedir tarball at
+# `onedir-url`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        required: true
+        description: SaltStack NG version, e.g. 4009.0.0 (base image tag and image tag)
+      onedir-url:
+        type: string
+        default: ""
+        description: >-
+          containerdisk only: URL of salt-<version>-onedir-linux-{arch}.tar.xz,
+          {arch} is replaced by x86_64 / arm64
+      kind:
+        type: choice
+        default: all
+        options:
+          - all
+          - docker
+          - containerdisk
+        description: Image kind to build
+      os:
+        type: string
+        default: all
+        description: Comma separated operating systems from catalog.yml, or all
+      arch:
+        type: choice
+        default: all
+        options:
+          - all
+          - x86_64
+          - arm64
+        description: Architecture to build
+      push:
+        type: boolean
+        default: false
+        description: Push the images to ghcr.io
+      latest:
+        type: boolean
+        default: false
+        description: Also tag the pushed images as latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  COLUMNS: 190
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  VERSION: ${{ inputs.version }}
+  SOURCE: ${{ github.server_url }}/${{ github.repository }}
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-24.04
+    outputs:
+      docker: ${{ steps.matrix.outputs.docker }}
+      containerdisk: ${{ steps.matrix.outputs.containerdisk }}
+      merge: ${{ steps.matrix.outputs.merge }}
+      archs: ${{ steps.matrix.outputs.archs }}
+      image-prefix: ${{ steps.image-prefix.outputs.image-prefix }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Requirements
+        run: |
+          python -m pip install -r requirements.txt
+
+      - name: Define Image Prefix
+        id: image-prefix
+        run: |
+          echo "image-prefix=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate The Build Matrix
+        id: matrix
+        env:
+          KIND: ${{ inputs.kind }}
+          IMAGES_OS: ${{ inputs.os }}
+          IMAGES_ARCH: ${{ inputs.arch }}
+          ONEDIR_URL: ${{ inputs.onedir-url }}
+        run: |
+          python scripts/images.py matrix --kind "${KIND}" --os "${IMAGES_OS}" \
+            --arch "${IMAGES_ARCH}" --version "${VERSION}" --onedir-url "${ONEDIR_URL}"
+
+  docker:
+    name: Docker ${{ matrix.os }} ${{ matrix.arch }}
+    needs:
+      - prepare
+    if: ${{ needs.prepare.outputs.docker != '' }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.docker) }}
+    env:
+      IMAGES_OS: ${{ matrix.os }}
+      IMAGES_ARCH: ${{ matrix.arch }}
+      IMAGE_PREFIX: ${{ needs.prepare.outputs.image-prefix }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Requirements
+        run: |
+          python -m pip install -r requirements.txt
+
+      # Also to pull the SaltStack NG base image, which may be private
+      - name: Log In To GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: |
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${REGISTRY_USER}" --password-stdin
+
+      # A BuildKit container builder: the image is built once for the smoke
+      # test and, from its cache, again to push it by digest
+      - name: Set Up Docker Buildx
+        run: |
+          docker buildx create --name images --driver docker-container --bootstrap --use
+
+      - name: Build Image
+        id: build
+        run: |
+          python scripts/images.py docker-build --os "${IMAGES_OS}" --arch "${IMAGES_ARCH}" \
+            --version "${VERSION}" --image-prefix "${IMAGE_PREFIX}" --source "${SOURCE}"
+
+      - name: Smoke Test Image
+        env:
+          IMAGE_REF: ${{ steps.build.outputs.image-ref }}
+        run: |
+          python scripts/images.py docker-smoke "${IMAGE_REF}"
+
+      - name: Push Image By Digest
+        id: push
+        if: ${{ inputs.push }}
+        run: |
+          python scripts/images.py docker-build --os "${IMAGES_OS}" --arch "${IMAGES_ARCH}" \
+            --version "${VERSION}" --image-prefix "${IMAGE_PREFIX}" --source "${SOURCE}" \
+            --push-by-digest
+
+      - name: Export Digest
+        if: ${{ inputs.push }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+
+      - name: Upload Digest
+        if: ${{ inputs.push }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digests-docker-${{ matrix.os }}-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+          if-no-files-found: error
+
+  containerdisk:
+    name: containerDisk ${{ matrix.os }} ${{ matrix.arch }}
+    needs:
+      - prepare
+    if: ${{ needs.prepare.outputs.containerdisk != '' }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.containerdisk) }}
+    env:
+      IMAGES_OS: ${{ matrix.os }}
+      IMAGES_ARCH: ${{ matrix.arch }}
+      IMAGE_PREFIX: ${{ needs.prepare.outputs.image-prefix }}
+      QCOW2: build/${{ matrix.os }}-${{ matrix.arch }}.qcow2
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Requirements
+        run: |
+          python -m pip install -r requirements.txt
+
+      # libguestfs-xfs: RHEL-like and Amazon Linux disks are XFS.
+      # isc-dhcp-client: the libguestfs appliance's DHCP client, without it
+      # the appliance has no network to install packages.
+      - name: Install libguestfs And QEMU
+        run: |
+          if [ "${IMAGES_ARCH}" = arm64 ]; then
+            QEMU=(qemu-system-arm qemu-efi-aarch64)
+          else
+            QEMU=(qemu-system-x86)
+          fi
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libguestfs-tools libguestfs-xfs isc-dhcp-client qemu-utils cloud-image-utils \
+            "${QEMU[@]}"
+          # supermin builds the libguestfs appliance from the host kernel
+          sudo chmod 0644 /boot/vmlinuz-*
+
+      - name: Enable KVM
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          else
+            echo "::warning::/dev/kvm is not available, libguestfs and QEMU use TCG (slow)"
+          fi
+
+      - name: Build qcow2
+        id: qcow2
+        env:
+          ONEDIR_URL: ${{ inputs.onedir-url }}
+          # Sent to github.com only: release assets or workflow artifacts of
+          # private repositories, see README.md
+          ONEDIR_TOKEN: ${{ secrets.ONEDIR_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/images.py qcow2 --os "${IMAGES_OS}" --arch "${IMAGES_ARCH}" \
+            --onedir "${ONEDIR_URL}" --output "${QCOW2}"
+
+      - name: Smoke Test qcow2
+        run: |
+          python scripts/images.py qcow2-smoke "${QCOW2}" --arch "${IMAGES_ARCH}"
+
+      - name: Log In To GitHub Container Registry
+        if: ${{ inputs.push }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: |
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${REGISTRY_USER}" --password-stdin
+
+      - name: Set Up Docker Buildx
+        if: ${{ inputs.push }}
+        run: |
+          docker buildx create --name images --driver docker-container --bootstrap --use
+
+      - name: Push containerDisk By Digest
+        id: push
+        if: ${{ inputs.push }}
+        env:
+          SALT_VERSION: ${{ steps.qcow2.outputs.salt-version }}
+        run: |
+          python scripts/images.py containerdisk-build --os "${IMAGES_OS}" --arch "${IMAGES_ARCH}" \
+            --version "${VERSION}" --image-prefix "${IMAGE_PREFIX}" --source "${SOURCE}" \
+            --qcow2 "${QCOW2}" --salt-version "${SALT_VERSION}" --push-by-digest
+
+      - name: Export Digest
+        if: ${{ inputs.push }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+
+      - name: Upload Digest
+        if: ${{ inputs.push }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digests-containerdisk-${{ matrix.os }}-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+          if-no-files-found: error
+
+  merge:
+    name: Manifest ${{ matrix.kind }} ${{ matrix.os }}
+    needs:
+      - prepare
+      - docker
+      - containerdisk
+    # Only when every selected build succeeded, so that no tag misses an arch;
+    # a kind that was not selected is skipped
+    if: >-
+      ${{ always() && inputs.push && needs.prepare.result == 'success'
+      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.merge) }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Requirements
+        run: |
+          python -m pip install -r requirements.txt
+
+      - name: Download Digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: digests-${{ matrix.kind }}-${{ matrix.os }}-*
+          path: digests/
+          merge-multiple: true
+
+      - name: Log In To GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: |
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${REGISTRY_USER}" --password-stdin
+
+      - name: Create Manifest Lists
+        env:
+          KIND: ${{ matrix.kind }}
+          IMAGES_OS: ${{ matrix.os }}
+          IMAGE_PREFIX: ${{ needs.prepare.outputs.image-prefix }}
+          ARCHS: ${{ needs.prepare.outputs.archs }}
+          PUSH_LATEST: ${{ inputs.latest }}
+        run: |
+          LATEST=()
+          if [ "${PUSH_LATEST}" = "true" ]; then
+            LATEST=(--latest)
+          fi
+          python scripts/images.py merge --kind "${KIND}" --os "${IMAGES_OS}" \
+            --version "${VERSION}" --image-prefix "${IMAGE_PREFIX}" --digests-dir digests \
+            --expected "${ARCHS}" "${LATEST[@]}"

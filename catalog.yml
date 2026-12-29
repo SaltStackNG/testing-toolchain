@@ -1,0 +1,109 @@
+# Testing toolchain images catalog.
+#
+# The single source of truth for scripts/images.py and the Build Images
+# workflow (.github/workflows/build-images.yml): the CI matrix is generated
+# from this file. Adding an operating system means adding one entry under
+# `os`. The OS names match pkg/images/images.yml of SaltStackNG/salt, whose
+# images (<salt_image>:<version>-<os>) the docker kind is built on.
+#
+# Published images, <image_prefix> defaults to ghcr.io/<owner>/<repository>:
+#
+#   <image_prefix>/<os>:<version>                  docker: Salt + systemd + sshd
+#   <image_prefix>/containerdisk-<os>:<version>    KubeVirt containerDisk
+
+image_prefix: ghcr.io/saltstackng/testing-toolchain
+
+# SaltStack NG container images, tagged <version>-<os>
+salt_image: ghcr.io/saltstackng/salt
+
+# Architectures, named as in the Salt onedir artifacts. Each one is built on a
+# native GitHub runner, without QEMU user-mode emulation.
+archs:
+  x86_64:
+    platform: linux/amd64
+    runner: ubuntu-24.04
+  arm64:
+    platform: linux/arm64
+    runner: ubuntu-24.04-arm
+
+# Operating systems.
+#
+# cloud_image: the OS cloud image the containerDisk is built from. `checksums`
+# is the URL of the distribution's checksum file and `file` a glob of the
+# image file name in it; the image is downloaded from the directory of the
+# checksum file and verified against it. {arch} is replaced by
+# arch_names[<arch>].
+#
+# selinux: relabel the file system after installing Salt into the disk.
+# packages: extra packages installed into the disk.
+os:
+  almalinux-9:
+    selinux: true
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: x86_64, arm64: aarch64}
+      checksums: https://repo.almalinux.org/almalinux/9/cloud/{arch}/images/CHECKSUM
+      file: AlmaLinux-9-GenericCloud-latest.{arch}.qcow2
+  amazonlinux-2023:
+    selinux: true
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: kvm, arm64: kvm-arm64}
+      checksums: https://cdn.amazonlinux.com/al2023/os-images/latest/{arch}/SHA256SUMS
+      file: al2023-kvm-*.xfs.gpt.qcow2
+  centos-stream-9:
+    selinux: true
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: x86_64, arm64: aarch64}
+      checksums: https://cloud.centos.org/centos/9-stream/{arch}/images/CentOS-Stream-GenericCloud-9-latest.{arch}.qcow2.SHA256SUM
+      file: CentOS-Stream-GenericCloud-9-latest.{arch}.qcow2
+  debian-12:
+    selinux: false
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: amd64, arm64: arm64}
+      checksums: https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS
+      file: debian-12-genericcloud-{arch}.qcow2
+  debian-13:
+    selinux: false
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: amd64, arm64: arm64}
+      checksums: https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+      file: debian-13-genericcloud-{arch}.qcow2
+  opensuse-leap-16:
+    selinux: true
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: x86_64, arm64: aarch64}
+      checksums: https://download.opensuse.org/distribution/leap/16.0/appliances/Leap-16.0-Minimal-VM.{arch}-Cloud.qcow2.sha256
+      file: Leap-16.0-Minimal-VM.{arch}-Cloud.qcow2
+  rockylinux-9:
+    selinux: true
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: x86_64, arm64: aarch64}
+      checksums: https://dl.rockylinux.org/pub/rocky/9/images/{arch}/Rocky-9-GenericCloud-Base.latest.{arch}.qcow2.CHECKSUM
+      file: Rocky-9-GenericCloud-Base.latest.{arch}.qcow2
+  ubuntu-2204:
+    selinux: false
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: amd64, arm64: arm64}
+      checksums: https://cloud-images.ubuntu.com/releases/22.04/release/SHA256SUMS
+      file: ubuntu-22.04-server-cloudimg-{arch}.img
+  ubuntu-2404:
+    selinux: false
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: amd64, arm64: arm64}
+      checksums: https://cloud-images.ubuntu.com/releases/24.04/release/SHA256SUMS
+      file: ubuntu-24.04-server-cloudimg-{arch}.img
+  ubuntu-2604:
+    selinux: false
+    packages: [qemu-guest-agent]
+    cloud_image:
+      arch_names: {x86_64: amd64, arm64: arm64}
+      checksums: https://cloud-images.ubuntu.com/releases/26.04/release/SHA256SUMS
+      file: ubuntu-26.04-server-cloudimg-{arch}.img

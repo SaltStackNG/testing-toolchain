@@ -1,0 +1,13 @@
+# Generate the missing SSH host keys on the first boot, so that every
+# container gets its own keys instead of ones baked into the image
+[Unit]
+Description=Generate SSH host keys
+Before=ssh.service sshd.service
+ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=multi-user.target
